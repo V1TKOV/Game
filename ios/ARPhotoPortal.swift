@@ -4,7 +4,7 @@ import ARKit
 import UIKit
 
 @main struct PortalApp: App {
-    var body: some Scene { WindowGroup { PortalScreen() } }
+    var body: some SwiftUI.Scene { WindowGroup { PortalScreen() } }
 }
 
 struct Scan: Identifiable {
