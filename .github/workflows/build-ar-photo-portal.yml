@@ -63,10 +63,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag=ar-photo-portal-ios-v0.2.0
+          tag=ar-photo-portal-ios-v0.3.0
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" ARPhotoPortal-unsigned.ipa --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" ARPhotoPortal-unsigned.ipa --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --prerelease --title "AR Photo Portal iOS 0.2.0" --notes "Неподписанная сборка: Object Capture, цветная 3D-модель USDZ, обложка и размещение в AR. Требуется совместимый iPhone с LiDAR."
+            gh release create "$tag" ARPhotoPortal-unsigned.ipa --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --prerelease --title "AR Photo Portal iOS 0.3.0" --notes "Неподписанная сборка: индикация сканирования сцены, реконструкция окружения и прицел размещения на горизонтальной поверхности."
           fi
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fx ARPhotoPortal-unsigned.ipa

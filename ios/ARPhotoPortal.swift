@@ -2,6 +2,7 @@ import SwiftUI
 import RealityKit
 import ARKit
 import UIKit
+import simd
 
 @main struct PortalApp: App {
     var body: some SwiftUI.Scene { WindowGroup { PortalScreen() } }
@@ -21,6 +22,8 @@ struct Scan: Identifiable {
     @Published var scans: [Scan] = []
     @Published var selected: Scan?
     @Published var progress = 0.0
+    @Published var shotCount = 0
+    @Published var capturing = false
     @Published var session = ObjectCaptureSession()
     private var current: Scan?
     private var builder: PhotogrammetrySession?
@@ -47,8 +50,17 @@ struct Scan: Identifiable {
             current = scan
             session = ObjectCaptureSession()
             session.start(imagesDirectory: images, configuration: .init())
+            shotCount = 0
+            capturing = false
+            let active = session
+            Task {
+                for await count in active.numberOfShotsTakenUpdates {
+                    guard self.session === active else { break }
+                    self.shotCount = count
+                }
+            }
             mode = .scanning
-            status = "Наведи камеру на предмет и обойди его"
+            status = "Направь камеру на сцену, затем нажми «Начать скан области»"
         } catch { status = error.localizedDescription }
     }
     func finish() {
@@ -70,6 +82,15 @@ struct Scan: Identifiable {
         }
         session.finish()
     }
+    func beginCapture() {
+        guard session.state == .ready else {
+            status = "Подожди, пока камера подготовит скан"
+            return
+        }
+        session.startCapturing()
+        capturing = true
+        status = "СКАН ИДЁТ · двигайся медленно, снимай стол и окружение с разных высот"
+    }
     func saveCover(_ image: UIImage) {
         guard let scan = current, let jpeg = image.jpegData(compressionQuality: 0.85) else { return }
         do {
@@ -81,7 +102,10 @@ struct Scan: Identifiable {
     }
     private func reconstruct(_ scan: Scan) async {
         do {
-            let job = try PhotogrammetrySession(input: scan.folder.appendingPathComponent("Images"))
+            var configuration = PhotogrammetrySession.Configuration()
+            configuration.ignoreBoundingBox = true
+            configuration.isObjectMaskingEnabled = false
+            let job = try PhotogrammetrySession(input: scan.folder.appendingPathComponent("Images"), configuration: configuration)
             builder = job
             try job.process(requests: [.modelFile(url: scan.model, detail: .reduced)])
             for try await output in job.outputs {
@@ -111,6 +135,7 @@ struct Scan: Identifiable {
 struct PortalScreen: View {
     @StateObject private var data = PortalData()
     @State private var camera = false
+    @State private var scanPulse = false
     var body: some View {
         VStack(spacing: 12) {
             HStack {
@@ -119,11 +144,31 @@ struct PortalScreen: View {
                 if data.mode != .home { Button("Главная") { data.mode = .home } }
             }.padding(.horizontal)
             if data.mode == .scanning {
-                ObjectCaptureView(session: data.session).hideObjectReticle(true).frame(maxWidth: .infinity, maxHeight: .infinity)
-                Text("Снимков: \(data.session.numberOfShotsTaken)")
+                ZStack(alignment: .top) {
+                    ObjectCaptureView(session: data.session).hideObjectReticle(true)
+                    if data.capturing {
+                        HStack(spacing: 9) {
+                            Circle().fill(.red).frame(width: 11, height: 11)
+                                .scaleEffect(scanPulse ? 1.45 : 0.75)
+                                .opacity(scanPulse ? 1 : 0.45)
+                                .onAppear {
+                                    withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
+                                        scanPulse = true
+                                    }
+                                }
+                            Text("СКАНИРОВАНИЕ ИДЁТ · \(data.shotCount) кадров")
+                                .font(.caption.bold())
+                        }
+                        .padding(12)
+                        .background(.black.opacity(0.78), in: Capsule())
+                        .padding(.top, 14)
+                        .accessibilityLabel("Сканирование идёт, снято \(data.shotCount) кадров")
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text(data.capturing ? "Снимков: \(data.shotCount) · обойди стол со всех сторон" : "Скан ещё не идёт")
                 HStack {
-                    Button("Начать скан области") { data.session.startCapturing() }
-                    Button("Завершить скан") { data.finish() }
+                    Button("Начать скан области") { data.beginCapture() }.disabled(data.capturing)
+                    Button("Завершить скан") { data.finish() }.disabled(!data.capturing || data.shotCount == 0)
                 }.buttonStyle(.borderedProminent)
             } else if data.mode == .placing {
                 ARScene(selected: $data.selected, status: $data.status).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -203,26 +248,76 @@ struct ARScene: UIViewRepresentable {
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
         view.session.run(config)
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.place(_:))))
+        context.coordinator.attach(to: view)
         return view
     }
     func updateUIView(_ view: ARView, context: Context) { context.coordinator.parent = self }
     final class Coordinator: NSObject {
         var parent: ARScene
+        private weak var view: ARView?
+        private var placed: AnchorEntity?
+        private let ring = UIView()
+        private let dot = UIView()
+        private var displayLink: CADisplayLink?
         init(_ parent: ARScene) { self.parent = parent }
+        deinit { displayLink?.invalidate() }
+        func attach(to view: ARView) {
+            self.view = view
+            ring.isUserInteractionEnabled = false
+            ring.layer.borderWidth = 2
+            ring.layer.borderColor = UIColor.white.withAlphaComponent(0.6).cgColor
+            ring.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+            view.addSubview(ring)
+            dot.backgroundColor = .white
+            dot.isUserInteractionEnabled = false
+            dot.bounds.size = CGSize(width: 6, height: 6)
+            dot.layer.cornerRadius = 3
+            view.addSubview(dot)
+            let link = CADisplayLink(target: self, selector: #selector(updateReticle))
+            link.preferredFramesPerSecond = 20
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+        private func target(in view: ARView) -> ARRaycastResult? {
+            let center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            return view.raycast(from: center, allowing: .existingPlaneGeometry, alignment: .horizontal).first
+                ?? view.raycast(from: center, allowing: .estimatedPlane, alignment: .horizontal).first
+        }
+        @objc private func updateReticle() {
+            guard let view, view.bounds.width > 0 else { return }
+            let hit = target(in: view)
+            let distance = hit.map { result -> Float in
+                let camera = view.session.currentFrame?.camera.transform.columns.3 ?? SIMD4<Float>(0, 0, 0, 1)
+                return simd_distance(SIMD3<Float>(camera.x, camera.y, camera.z),
+                                     SIMD3<Float>(result.worldTransform.columns.3.x, result.worldTransform.columns.3.y, result.worldTransform.columns.3.z))
+            } ?? 2
+            let diameter = CGFloat(min(110, max(28, 75 / max(0.3, distance))))
+            ring.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+            ring.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            ring.layer.cornerRadius = diameter / 2
+            ring.layer.borderColor = (hit == nil ? UIColor.white.withAlphaComponent(0.5) : UIColor.systemMint).cgColor
+            dot.center = ring.center
+        }
         @objc func place(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view as? ARView, let scan = parent.selected else { return }
-            guard let hit = view.raycast(from: gesture.location(in: view), allowing: .estimatedPlane, alignment: .any).first else {
-                parent.status = "Поводи камерой вокруг поверхности и коснись ещё раз"
+            guard let hit = target(in: view) else {
+                parent.status = "Прицел не нашёл горизонтальную поверхность. Поводи камерой и попробуй снова."
                 return
             }
             do {
                 let model = try ModelEntity.loadModel(contentsOf: scan.model)
                 model.generateCollisionShapes(recursive: true)
-                let anchor = AnchorEntity(world: hit.worldTransform)
+                let bounds = model.visualBounds(relativeTo: model)
+                model.position.y = -bounds.min.y
+                var upright = matrix_identity_float4x4
+                upright.columns.3 = hit.worldTransform.columns.3
+                let anchor = AnchorEntity(world: upright)
                 anchor.addChild(model)
+                placed?.removeFromParent()
                 view.scene.addAnchor(anchor)
+                placed = anchor
                 view.installGestures([.translation, .rotation, .scale], for: model)
-                parent.status = "3D-скан размещён. Перемещай и масштабируй пальцами."
+                parent.status = "Сцена размещена. Для нового места наведи прицел и коснись экрана."
             } catch { parent.status = "Модель не открылась: \(error.localizedDescription)" }
         }
     }
