@@ -119,11 +119,10 @@ struct PortalScreen: View {
                 if data.mode != .home { Button("Главная") { data.mode = .home } }
             }.padding(.horizontal)
             if data.mode == .scanning {
-                ObjectCaptureView(session: data.session).frame(maxWidth: .infinity, maxHeight: .infinity)
+                ObjectCaptureView(session: data.session).hideObjectReticle(true).frame(maxWidth: .infinity, maxHeight: .infinity)
                 Text("Снимков: \(data.session.numberOfShotsTaken)")
                 HStack {
-                    Button("Найти объект") { _ = data.session.startDetecting() }
-                    Button("Снимать") { data.session.startCapturing() }
+                    Button("Начать скан области") { data.session.startCapturing() }
                     Button("Завершить скан") { data.finish() }
                 }.buttonStyle(.borderedProminent)
             } else if data.mode == .placing {
