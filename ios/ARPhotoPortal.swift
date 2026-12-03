@@ -53,7 +53,6 @@ struct Scan: Identifiable {
     }
     func finish() {
         guard session.numberOfShotsTaken > 0 else { status = "Сначала сними объект"; return }
-        session.finish()
         status = "Сохраняю снимки…"
         Task {
             for await state in session.stateUpdates {
@@ -69,6 +68,7 @@ struct Scan: Identifiable {
                 }
             }
         }
+        session.finish()
     }
     func saveCover(_ image: UIImage) {
         guard let scan = current, let jpeg = image.jpegData(compressionQuality: 0.85) else { return }
