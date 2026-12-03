@@ -26,7 +26,7 @@ jobs:
           cp ios/Info.plist "$app/Info.plist"
           plutil -lint "$app/Info.plist"
           xcrun --sdk iphoneos swiftc -parse-as-library -O -swift-version 5 \
-            -target arm64-apple-ios16.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -target arm64-apple-ios18.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
             ios/ARPhotoPortal.swift -o "$app/ARPhotoPortal"
           xcrun lipo "$app/ARPhotoPortal" -verify_arch arm64
           xcrun vtool -show-build "$app/ARPhotoPortal" | grep -Ei 'platform[[:space:]]+IOS[[:space:]]*$'
@@ -63,10 +63,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag=ar-photo-portal-ios-v0.1.0
+          tag=ar-photo-portal-ios-v0.2.0
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" ARPhotoPortal-unsigned.ipa --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" ARPhotoPortal-unsigned.ipa --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --prerelease --title "AR Photo Portal iOS 0.1.0" --notes "Неподписанная сборка для импорта в LiveContainer. Прототип анимации фото, без 3D-реконструкции."
+            gh release create "$tag" ARPhotoPortal-unsigned.ipa --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --prerelease --title "AR Photo Portal iOS 0.2.0" --notes "Неподписанная сборка: Object Capture, цветная 3D-модель USDZ, обложка и размещение в AR. Требуется совместимый iPhone с LiDAR."
           fi
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fx ARPhotoPortal-unsigned.ipa

@@ -1,250 +1,230 @@
+import SwiftUI
+import RealityKit
+import ARKit
 import UIKit
-import AVFoundation
-import PhotosUI
 
-@main
-final class AppDelegate: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
-    func application(_ application: UIApplication,
-                     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = PortalController()
-        window.makeKeyAndVisible()
-        self.window = window
-        return true
+@main struct PortalApp: App {
+    var body: some Scene { WindowGroup { PortalScreen() } }
+}
+
+struct Scan: Identifiable {
+    let folder: URL
+    var id: String { folder.lastPathComponent }
+    var model: URL { folder.appendingPathComponent("model.usdz") }
+    var cover: URL { folder.appendingPathComponent("cover.jpg") }
+}
+
+@MainActor final class PortalData: ObservableObject {
+    enum Mode { case home, scanning, cover, processing, placing }
+    @Published var mode: Mode = .home
+    @Published var status = "Сканируй предмет с разных сторон"
+    @Published var scans: [Scan] = []
+    @Published var selected: Scan?
+    @Published var progress = 0.0
+    @Published var session = ObjectCaptureSession()
+    private var current: Scan?
+    private var builder: PhotogrammetrySession?
+    init() { refresh() }
+    private var root: URL {
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Scans")
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    func refresh() {
+        scans = ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
+            .map { Scan(folder: $0) }
+            .filter { FileManager.default.fileExists(atPath: $0.model.path) && FileManager.default.fileExists(atPath: $0.cover.path) }
+    }
+    func start() {
+        guard ObjectCaptureSession.isSupported && PhotogrammetrySession.isSupported else {
+            status = "Сканирование на этом iPhone не поддерживается: нужен совместимый LiDAR."
+            return
+        }
+        let scan = Scan(folder: root.appendingPathComponent(UUID().uuidString))
+        let images = scan.folder.appendingPathComponent("Images")
+        do {
+            try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+            current = scan
+            session = ObjectCaptureSession()
+            session.start(imagesDirectory: images, configuration: .init())
+            mode = .scanning
+            status = "Наведи камеру на предмет и обойди его"
+        } catch { status = error.localizedDescription }
+    }
+    func finish() {
+        guard session.numberOfShotsTaken > 0 else { status = "Сначала сними объект"; return }
+        session.finish()
+        status = "Сохраняю снимки…"
+        Task {
+            for await state in session.stateUpdates {
+                if state == .completed {
+                    mode = .cover
+                    status = "Сделай фото для обложки"
+                    break
+                }
+                if case .failed(let error) = state {
+                    mode = .home
+                    status = "Ошибка сканирования: \(error.localizedDescription)"
+                    break
+                }
+            }
+        }
+    }
+    func saveCover(_ image: UIImage) {
+        guard let scan = current, let jpeg = image.jpegData(compressionQuality: 0.85) else { return }
+        do {
+            try jpeg.write(to: scan.cover)
+            mode = .processing
+            status = "Создаю цветную 3D-модель…"
+            Task { await reconstruct(scan) }
+        } catch { status = error.localizedDescription }
+    }
+    private func reconstruct(_ scan: Scan) async {
+        do {
+            let job = try PhotogrammetrySession(input: scan.folder.appendingPathComponent("Images"))
+            builder = job
+            try job.process(requests: [.modelFile(url: scan.model, detail: .reduced)])
+            for try await output in job.outputs {
+                switch output {
+                case .requestProgress(_, let value): progress = value
+                case .requestError(_, let error): throw error
+                case .processingComplete:
+                    guard FileManager.default.fileExists(atPath: scan.model.path) else { throw NSError(domain: "Portal", code: 1) }
+                    builder = nil
+                    current = nil
+                    refresh()
+                    selected = scan
+                    mode = .placing
+                    status = "Нажми на обложку, затем коснись поверхности"
+                    return
+                default: break
+                }
+            }
+        } catch {
+            builder = nil
+            mode = .home
+            status = "Не удалось собрать модель: \(error.localizedDescription)"
+        }
     }
 }
 
-final class PortalController: UIViewController, PHPickerViewControllerDelegate {
-    private let cameraBox = UIView()
-    private let stage = UIView()
-    private let photo = UIImageView()
-    private let caption = UILabel()
-    private let hint = UILabel()
-    private let throwButton = UIButton(type: .system)
-    private let cameraButton = UIButton(type: .system)
-    private let session = AVCaptureSession()
-    private let cameraQueue = DispatchQueue(label: "com.v1tkov.arphotoportal.camera")
-    private var preview: AVCaptureVideoPreviewLayer?
-    private var photoRequest = UUID()
-    private var cameraReady = false
-    private let accent = UIColor(red: 0.46, green: 0.97, blue: 0.83, alpha: 1)
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        overrideUserInterfaceStyle = .dark
-        view.backgroundColor = UIColor(red: 0.025, green: 0.048, blue: 0.077, alpha: 1)
-        let scroll = UIScrollView()
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 14
-        view.addSubview(scroll)
-        scroll.addSubview(stack)
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        let safe = view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: safe.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -18),
-            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -22),
-            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -36)
-        ])
-        let tag = label("AR PHOTO PORTAL · 001", 12, .bold, accent)
-        let title = label("Брось фотографию в пространство", 32, .bold, .white)
-        stack.addArrangedSubview(tag)
-        stack.addArrangedSubview(title)
-        stage.backgroundColor = UIColor(red: 0.04, green: 0.085, blue: 0.12, alpha: 1)
-        stage.layer.cornerRadius = 20
-        stage.layer.borderColor = accent.withAlphaComponent(0.28).cgColor
-        stage.layer.borderWidth = 1
-        stage.clipsToBounds = true
-        stack.addArrangedSubview(stage)
-        stage.heightAnchor.constraint(equalTo: stage.widthAnchor, multiplier: 0.93).isActive = true
-        stage.addSubview(cameraBox)
-        stage.addSubview(photo)
-        stage.addSubview(hint)
-        for item in [cameraBox, photo, hint] { item.translatesAutoresizingMaskIntoConstraints = false }
-        photo.contentMode = .scaleAspectFit
-        photo.isAccessibilityElement = true
-        photo.accessibilityLabel = "Выбранная фотография"
-        hint.text = "◌\nВыбери фотографию объекта"
-        hint.font = .systemFont(ofSize: 18, weight: .semibold)
-        hint.textAlignment = .center
-        hint.numberOfLines = 0
-        hint.textColor = .white
-        NSLayoutConstraint.activate([
-            cameraBox.topAnchor.constraint(equalTo: stage.topAnchor),
-            cameraBox.bottomAnchor.constraint(equalTo: stage.bottomAnchor),
-            cameraBox.leadingAnchor.constraint(equalTo: stage.leadingAnchor),
-            cameraBox.trailingAnchor.constraint(equalTo: stage.trailingAnchor),
-            photo.centerXAnchor.constraint(equalTo: stage.centerXAnchor),
-            photo.centerYAnchor.constraint(equalTo: stage.centerYAnchor),
-            photo.widthAnchor.constraint(equalTo: stage.widthAnchor, multiplier: 0.85),
-            photo.heightAnchor.constraint(equalTo: stage.heightAnchor, multiplier: 0.85),
-            hint.centerYAnchor.constraint(equalTo: stage.centerYAnchor),
-            hint.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: 12),
-            hint.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -12)
-        ])
-        caption.text = "Камера выключена. Можно выбрать фото."
-        caption.font = .systemFont(ofSize: 13, weight: .medium)
-        caption.textColor = accent
-        caption.numberOfLines = 0
-        stack.addArrangedSubview(caption)
-        let pickButton = UIButton(type: .system)
-        let resetButton = UIButton(type: .system)
-        configure(cameraButton, "Открыть камеру", #selector(openCamera))
-        configure(pickButton, "Выбрать фото", #selector(pickPhoto))
-        configure(throwButton, "Бросить в AR ↗", #selector(throwPhoto), prominent: true)
-        configure(resetButton, "Сбросить", #selector(resetPhoto))
-        throwButton.isEnabled = false
-        [row(cameraButton, pickButton), row(throwButton, resetButton)].forEach { stack.addArrangedSubview($0) }
-        stack.addArrangedSubview(label("Это прототип: фото анимируется поверх камеры, без 3D-реконструкции и привязки к комнате.", 13, .regular, .secondaryLabel))
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        preview?.frame = cameraBox.bounds
-    }
-
-    private func label(_ text: String, _ size: CGFloat, _ weight: UIFont.Weight, _ color: UIColor) -> UILabel {
-        let item = UILabel()
-        item.text = text
-        item.numberOfLines = 0
-        item.font = .systemFont(ofSize: size, weight: weight)
-        item.textColor = color
-        return item
-    }
-
-    private func row(_ a: UIView, _ b: UIView) -> UIStackView {
-        let result = UIStackView(arrangedSubviews: [a, b])
-        result.spacing = 10
-        result.distribution = .fillEqually
-        return result
-    }
-
-    private func configure(_ button: UIButton, _ title: String, _ action: Selector, prominent: Bool = false) {
-        var appearance: UIButton.Configuration = prominent ? .filled() : .tinted()
-        appearance.title = title
-        appearance.baseBackgroundColor = accent
-        appearance.baseForegroundColor = prominent ? .black : accent
-        appearance.cornerStyle = .medium
-        button.configuration = appearance
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
-        button.addTarget(self, action: action, for: .touchUpInside)
-    }
-
-    @objc private func openCamera() {
-        cameraButton.isEnabled = false
-        AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if allowed {
-                    self.startCamera()
-                } else {
-                    self.caption.text = "Нет доступа к камере. Фото всё равно можно выбрать."
-                    self.cameraButton.isEnabled = true
-                }
+struct PortalScreen: View {
+    @StateObject private var data = PortalData()
+    @State private var camera = false
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("PHOTO → SPACE").font(.caption.bold()).foregroundStyle(.mint)
+                Spacer()
+                if data.mode != .home { Button("Главная") { data.mode = .home } }
+            }.padding(.horizontal)
+            if data.mode == .scanning {
+                ObjectCaptureView(session: data.session).frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text("Снимков: \(data.session.numberOfShotsTaken)")
+                HStack {
+                    Button("Найти объект") { _ = data.session.startDetecting() }
+                    Button("Снимать") { data.session.startCapturing() }
+                    Button("Завершить скан") { data.finish() }
+                }.buttonStyle(.borderedProminent)
+            } else if data.mode == .placing {
+                ARScene(selected: $data.selected, status: $data.status).frame(maxWidth: .infinity, maxHeight: .infinity)
+                ScrollView(.horizontal) {
+                    HStack {
+                        ForEach(data.scans) { scan in
+                            Button {
+                                data.selected = scan
+                                data.status = "Коснись места в кадре для размещения скана"
+                            } label: {
+                                if let image = UIImage(contentsOfFile: scan.cover.path) {
+                                    Image(uiImage: image).resizable().scaledToFill()
+                                        .frame(width: 100, height: 85).clipped().cornerRadius(10)
+                                }
+                            }
+                        }
+                    }.padding(.horizontal)
+                }.frame(height: 105)
+            } else if data.mode == .cover {
+                Spacer()
+                Text("Скан готов. Сделай фотографию для обложки.")
+                Button("Сделать фото") { camera = true }.buttonStyle(.borderedProminent)
+                Spacer()
+            } else if data.mode == .processing {
+                Spacer()
+                ProgressView(value: data.progress).padding()
+                Text("Сборка модели: \(Int(data.progress * 100))%")
+                Spacer()
+            } else {
+                Spacer()
+                Image(systemName: "cube.transparent").font(.system(size: 70)).foregroundStyle(.mint)
+                Button("Отсканировать пространство") { data.start() }.buttonStyle(.borderedProminent)
+                Button("Открыть AR-камеру") { data.mode = .placing }.buttonStyle(.bordered)
+                Text("Сохранённых сканов: \(data.scans.count)")
+                Spacer()
             }
+            Text(data.status).font(.footnote).multilineTextAlignment(.center).padding(.horizontal)
         }
+        .padding(.vertical)
+        .background(Color(red: 0.025, green: 0.048, blue: 0.077))
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $camera) { CoverCamera { data.saveCover($0) } }
     }
+}
 
-    private func startCamera() {
-        cameraQueue.async { [weak self] in
-            guard let self = self else { return }
-            if self.session.inputs.isEmpty {
-                guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-                      let input = try? AVCaptureDeviceInput(device: device), self.session.canAddInput(input) else {
-                    DispatchQueue.main.async {
-                        self.caption.text = "Камера недоступна. Можно выбрать фото."
-                        self.cameraButton.isEnabled = true
-                    }
-                    return
-                }
-                self.session.addInput(input)
+struct CoverCamera: UIViewControllerRepresentable {
+    let done: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ view: UIImagePickerController, context: Context) {}
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: CoverCamera
+        init(_ parent: CoverCamera) { self.parent = parent }
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            if let image = info[.originalImage] as? UIImage { parent.done(image) }
+            parent.dismiss()
+        }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
+    }
+}
+
+struct ARScene: UIViewRepresentable {
+    @Binding var selected: Scan?
+    @Binding var status: String
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> ARView {
+        let view = ARView(frame: .zero)
+        view.automaticallyConfigureSession = false
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal, .vertical]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
+        view.session.run(config)
+        view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.place(_:))))
+        return view
+    }
+    func updateUIView(_ view: ARView, context: Context) { context.coordinator.parent = self }
+    final class Coordinator: NSObject {
+        var parent: ARScene
+        init(_ parent: ARScene) { self.parent = parent }
+        @objc func place(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view as? ARView, let scan = parent.selected else { return }
+            guard let hit = view.raycast(from: gesture.location(in: view), allowing: .estimatedPlane, alignment: .any).first else {
+                parent.status = "Поводи камерой вокруг поверхности и коснись ещё раз"
+                return
             }
-            if !self.session.isRunning { self.session.startRunning() }
-            let running = self.session.isRunning
-            DispatchQueue.main.async {
-                if running && self.preview == nil {
-                    let layer = AVCaptureVideoPreviewLayer(session: self.session)
-                    layer.videoGravity = .resizeAspectFill
-                    layer.connection?.videoOrientation = .portrait
-                    layer.frame = self.cameraBox.bounds
-                    self.cameraBox.layer.addSublayer(layer)
-                    self.preview = layer
-                }
-                self.cameraReady = running
-                self.cameraButton.isEnabled = !running
-                self.caption.text = running ? "Камера готова." : "Камера не запустилась. Можно выбрать фото."
-            }
+            do {
+                let model = try ModelEntity.loadModel(contentsOf: scan.model)
+                model.generateCollisionShapes(recursive: true)
+                let anchor = AnchorEntity(world: hit.worldTransform)
+                anchor.addChild(model)
+                view.scene.addAnchor(anchor)
+                view.installGestures([.translation, .rotation, .scale], for: model)
+                parent.status = "3D-скан размещён. Перемещай и масштабируй пальцами."
+            } catch { parent.status = "Модель не открылась: \(error.localizedDescription)" }
         }
-    }
-
-    @objc private func pickPhoto() {
-        var config = PHPickerConfiguration()
-        config.selectionLimit = 1
-        config.filter = .images
-        let picker = PHPickerViewController(configuration: config)
-        picker.delegate = self
-        present(picker, animated: true)
-    }
-
-    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-        picker.dismiss(animated: true)
-        guard let provider = results.first?.itemProvider, provider.canLoadObject(ofClass: UIImage.self) else { return }
-        let request = UUID()
-        photoRequest = request
-        caption.text = "Загружаю фото…"
-        provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
-            let image = object as? UIImage
-            DispatchQueue.main.async {
-                guard let self = self, request == self.photoRequest else { return }
-                guard let image = image else {
-                    self.caption.text = "Фото не открылось. Выбери другое."
-                    return
-                }
-                self.photo.image = image
-                self.photo.layer.removeAllAnimations()
-                self.photo.transform = .identity
-                self.photo.alpha = 1
-                self.hint.isHidden = true
-                self.throwButton.isEnabled = true
-                self.caption.text = "Фото готово. Нажми «Бросить в AR»."
-            }
-        }
-    }
-
-    @objc private func throwPhoto() {
-        guard photo.image != nil else { return }
-        if UIAccessibility.isReduceMotionEnabled {
-            photo.transform = .identity
-            photo.alpha = 1
-        } else {
-            photo.layer.removeAllAnimations()
-            photo.transform = CGAffineTransform(translationX: 0, y: 32).scaledBy(x: 0.55, y: 0.55)
-            photo.alpha = 0.25
-            UIView.animate(withDuration: 0.68, delay: 0, usingSpringWithDamping: 0.67,
-                           initialSpringVelocity: 0.5, options: [.beginFromCurrentState], animations: {
-                self.photo.transform = .identity
-                self.photo.alpha = 1
-            })
-        }
-        caption.text = "Фото появилось поверх камеры."
-    }
-
-    @objc private func resetPhoto() {
-        photoRequest = UUID()
-        photo.layer.removeAllAnimations()
-        photo.transform = .identity
-        photo.alpha = 1
-        photo.image = nil
-        hint.isHidden = false
-        throwButton.isEnabled = false
-        caption.text = cameraReady ? "Камера готова. Выбери фото." : "Выбери фото или открой камеру."
     }
 }

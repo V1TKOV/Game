@@ -1,1 +1,0 @@
-{"name":"ar-photo-portal","private":true,"type":"module","scripts":{"test":"node --check app.js"}}
